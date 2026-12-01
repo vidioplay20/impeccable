@@ -14,6 +14,7 @@
 //! URL is ever written to either.
 pub mod asset;
 pub mod browser;
+pub mod claims;
 pub mod host_setup;
 pub mod page_agent;
 pub mod presence;
@@ -66,7 +67,20 @@ pub trait Upstream {
     fn upload(&mut self, _url: &str, _content_type: &str, _bytes: &[u8]) -> Result<(), String> {
         Err("Uploads aren't available here.".into())
     }
+    /// The claims door, for this session's observer (REN-2503); None where there is none.
+    fn claims_door(&self) -> Option<Box<dyn claims::Door>> {
+        None
+    }
+    /// The instance handle every `/mcp` call carries as `Impeccable-Instance` while this session holds its inbox.
+    fn set_instance(&mut self, _instance: Option<String>) {}
+    /// Where the CLI keeps its sign-in: "keychain" or "file".
+    fn credential_store(&self) -> Option<&'static str> {
+        None
+    }
 }
+
+/// What the initialize instructions add when the sign-in is a file any program the agent runs could read.
+pub const FILE_STORE_NOTE: &str = "Impeccable's sign-in on this machine is kept in a file, not the system keychain, so programs run here can read it.";
 
 /// `impeccable mcp`: serve stdin until it closes.
 pub fn run(args: &[String], io: &mut Io) -> i32 {
@@ -123,8 +137,74 @@ pub fn serve_session(
     socket: Option<&std::path::Path>,
     here: Option<(&std::collections::HashMap<String, String>, &std::path::Path)>,
 ) {
+    // The door is taken here (cheap); finding the session (`ps`, a Loop record, git, a claim) runs on its own thread.
+    let setup = here.and_then(|(env, cwd)| {
+        let door = upstream.claims_door()?;
+        let (env, cwd) = (env.clone(), cwd.to_path_buf());
+        Some(Box::new(move || observe(&env, &cwd, door)) as Setup)
+    });
+    serve_all(input, out, err, upstream, socket, here, None, setup);
+}
+
+/// `serve` with an observer already made (tests): its claim, receipts and header, without finding a harness.
+pub fn serve_observed(input: impl BufRead, out: &mut dyn Write, err: &mut dyn Write, upstream: &mut dyn Upstream, observer: claims::Observer) {
+    serve_all(input, out, err, upstream, None, None, Some(observer), None);
+}
+
+/// `serve` with this session's observer found by `setup` (tests): started at `initialize`, off the serving thread.
+pub fn serve_observing(
+    input: impl BufRead,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    upstream: &mut dyn Upstream,
+    setup: impl FnOnce() -> Option<claims::Observer> + Send + 'static,
+) {
+    serve_all(input, out, err, upstream, None, None, None, Some(Box::new(setup)));
+}
+
+/// Finds this session's observer, off the serving thread.
+type Setup = Box<dyn FnOnce() -> Option<claims::Observer> + Send>;
+
+/// This session's observer: its harness, found from one process list, and the Loop record that names it. The
+/// repository is read (git, under the critiques' deadline) only once that record is found.
+#[cfg(unix)]
+fn observe(env: &HashMap<String, String>, cwd: &std::path::Path, door: Box<dyn claims::Door>) -> Option<claims::Observer> {
+    let harness = claims::this_harness(&presence::snapshot())?;
+    let place = claims::Place {
+        home: impeccable_account::config::impeccable_home(env)?,
+        loop_root: claims::loop_root(env)?,
+        cwd: cwd.to_path_buf(),
+        project: String::new(),
+        branch: None,
+        renew_every: Duration::from_secs(20),
+    };
+    claims::observe(door, &harness, place, |cwd| {
+        let (key, branch) = impeccable_account::health::repo_key_and_branch(&cwd.display().to_string(), env).unwrap_or_default();
+        (if key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()) { key } else { String::new() }, branch)
+    })
+}
+#[cfg(not(unix))]
+fn observe(_env: &HashMap<String, String>, _cwd: &std::path::Path, _door: Box<dyn claims::Door>) -> Option<claims::Observer> {
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serve_all(
+    input: impl BufRead,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    upstream: &mut dyn Upstream,
+    socket: Option<&std::path::Path>,
+    here: Option<(&std::collections::HashMap<String, String>, &std::path::Path)>,
+    mut observer: Option<claims::Observer>,
+    mut setup: Option<Setup>,
+) {
     let mut agent: Option<String> = None;
     let mut presence: Option<presence::Presence> = None;
+    // The session being found, and the name it gave itself meanwhile.
+    let mut finding: Option<std::sync::mpsc::Receiver<Option<claims::Observer>>> = None;
+    // Shared with the finding thread, which names the observer the moment it's made.
+    let named_meanwhile: std::sync::Arc<std::sync::Mutex<Option<String>>> = Default::default();
     // The relay connection, kept only while this agent holds the browser (its last call wasn't refused as busy).
     let mut link: Option<browser::Link> = None;
     // Which relay socket was there at the last tools/list (its device, inode and change time, so a relay
@@ -134,6 +214,21 @@ pub fn serve_session(
     let relay_there = || socket.and_then(browser::socket_identity);
     for line in input.lines() {
         let Ok(line) = line else { break };
+        if let Some(found) = finding.as_ref().map(std::sync::mpsc::Receiver::try_recv) {
+            match found {
+                Ok(o) => {
+                    observer = o;
+                    finding = None;
+                    // A name given after the finding thread looked.
+                    let late = named_meanwhile.lock().unwrap_or_else(|p| p.into_inner()).take();
+                    if let (Some(o), Some(from)) = (observer.as_mut(), late) {
+                        o.named(&from);
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => finding = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
         if line.trim().is_empty() {
             continue;
         }
@@ -146,11 +241,41 @@ pub fn serve_session(
             if let (Some((env, cwd)), None) = (here, &presence) {
                 presence = presence::Presence::start(env, agent.as_deref().unwrap_or("agent"), cwd);
             }
+            // Found on its own thread: a `ps`, a git read and a claim never hold up the agent's start or its calls.
+            if let Some(setup) = setup.take() {
+                let (found, finds) = std::sync::mpsc::channel();
+                let named = std::sync::Arc::clone(&named_meanwhile);
+                std::thread::spawn(move || {
+                    let mut o = setup();
+                    // Named while it was being found: claim now, not with the agent's next line.
+                    let from = named.lock().unwrap_or_else(|p| p.into_inner()).take();
+                    if let (Some(o), Some(from)) = (o.as_mut(), from) {
+                        o.named(&from);
+                    }
+                    let _ = found.send(o);
+                });
+                finding = Some(finds);
+            }
         }
         // The name the session gives itself, before a missing one is filled with the harness's.
-        if let (Some(p), Some(from)) = (presence.as_mut(), named_by(&request)) {
-            p.named(&from);
+        if let Some(from) = named_by(&request) {
+            if let Some(p) = presence.as_mut() {
+                p.named(&from);
+            }
+            match observer.as_mut() {
+                Some(o) => o.named(&from),
+                None if finding.is_some() => {
+                    named_meanwhile.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert(from);
+                }
+                None => {}
+            }
         }
+        let tool = request.pointer("/params/name").and_then(Value::as_str).map(str::to_string);
+        // A call that names nothing still takes back a claim that lapsed, under the name the inbox has.
+        if let (Some(o), true, None) = (observer.as_mut(), is_needs_you_call(&request), named_by(&request)) {
+            o.reclaim();
+        }
+        upstream.set_instance(observer.as_ref().and_then(claims::Observer::instance));
         asked_as(&mut request, agent.as_deref());
         if listed_with.is_some_and(|was| was != relay_there()) {
             frame(out, &json!({ "jsonrpc": "2.0", "method": "notifications/tools/list_changed" }));
@@ -187,7 +312,31 @@ pub fn serve_session(
                     None => reply = json!({ "jsonrpc": "2.0", "id": request["id"], "result": { "tools": browser::tools() } }),
                 }
             }
-            frame(out, &reply);
+            if request.get("method").and_then(Value::as_str) == Some("initialize") && upstream.credential_store() == Some("file") {
+                if let Some(result) = reply.get_mut("result") {
+                    result["instructions"] = json!(match result["instructions"].as_str() {
+                        Some(said) if !said.is_empty() => format!("{said}\n\n{FILE_STORE_NOTE}"),
+                        _ => FILE_STORE_NOTE.to_string(),
+                    });
+                }
+            }
+            let mut handed = Vec::new();
+            if let (Some(o), Some(tool)) = (observer.as_mut(), tool.as_deref().filter(|t| t.starts_with("needs_you."))) {
+                if let Some(result) = reply.get("result").filter(|_| tool == "needs_you.answer") {
+                    handed = claims::deliveries(result);
+                }
+                if let Some(content) = reply.pointer_mut("/result/content").and_then(Value::as_array_mut) {
+                    if let Some(note) = o.take_note() {
+                        content.push(json!({ "type": "text", "text": note }));
+                    }
+                }
+            }
+            // Received means handed over: the receipt follows the written, flushed reply, never precedes it.
+            if frame(out, &reply) && !handed.is_empty() {
+                if let Some(o) = observer.as_mut() {
+                    o.received(&handed);
+                }
+            }
         }
     }
 }
@@ -298,9 +447,14 @@ fn browsed(request: &Value, socket: &std::path::Path, agent: &str, link: &mut Op
     })
 }
 
-fn frame(out: &mut dyn Write, v: &Value) {
-    let _ = writeln!(out, "{v}");
-    let _ = out.flush();
+/// Write one frame; whether it reached the agent's pipe.
+fn frame(out: &mut dyn Write, v: &Value) -> bool {
+    writeln!(out, "{v}").is_ok() && out.flush().is_ok()
+}
+
+fn is_needs_you_call(request: &Value) -> bool {
+    request.get("method").and_then(Value::as_str) == Some("tools/call")
+        && request.pointer("/params/name").and_then(Value::as_str).is_some_and(|n| n.starts_with("needs_you."))
 }
 
 /// The reply to one request; None for a notification.
@@ -399,11 +553,13 @@ fn failed(id: &Value, f: Failure) -> Value {
 /// The real account service, under the CLI's stored sign-in. `browser`: whether one can open here; `open` opens one
 /// on the authorization URL and says whether it did (tests hand in the fake service's).
 pub fn service(env: HashMap<String, String>, browser: bool, open: Box<dyn FnMut(&str) -> bool>) -> impl Upstream {
-    Service { env, browser, open, unopened: None }
+    Service { env, browser, open, unopened: None, instance: None }
 }
 
 struct Service {
     env: HashMap<String, String>,
+    /// `Impeccable-Instance` for every call, while this session holds its inbox.
+    instance: Option<String>,
     browser: bool,
     open: Box<dyn FnMut(&str) -> bool>,
     /// A sign-in whose browser did not open, still waiting out its own deadline on its worker (which holds the
@@ -433,7 +589,8 @@ impl Upstream for Service {
             Err(SessionError::NotSignedIn | SessionError::Expired) => return Err(Failure::Auth),
             Err(e) => return Err(Failure::Other(e.to_string())),
         };
-        match session.call(|client, token| client.post_json(&url, token, request.clone())) {
+        let headers: Vec<(&str, &str)> = self.instance.as_deref().map(|i| ("Impeccable-Instance", i)).into_iter().collect();
+        match session.call(|client, token| client.post_json_with(&url, token, request.clone(), &headers)) {
             Ok(reply) => Ok(reply),
             Err(SessionError::NotSignedIn | SessionError::Expired) => Err(Failure::Auth),
             // 401: the sign-in is gone. 403 only for a missing scope (the service says `insufficient_scope`): a plan
@@ -451,6 +608,22 @@ impl Upstream for Service {
 
     fn browser(&self) -> bool {
         self.browser
+    }
+
+    fn claims_door(&self) -> Option<Box<dyn claims::Door>> {
+        Some(Box::new(ClaimsDoor { env: self.env.clone(), offered: Default::default() }))
+    }
+
+    fn set_instance(&mut self, instance: Option<String>) {
+        self.instance = instance;
+    }
+
+    fn credential_store(&self) -> Option<&'static str> {
+        let account = Account::from_env(&self.env).ok()?;
+        match impeccable_account::store::Store::new(&account).state().filter(|s| s.signed_in)?.backend {
+            impeccable_account::store::Backend::Keychain => Some("keychain"),
+            impeccable_account::store::Backend::File => Some("file"),
+        }
     }
 
     fn sign_in(&mut self) -> Result<(), String> {
@@ -491,6 +664,54 @@ impl Upstream for Service {
             Ok(true) => Ok(()),
             _ => Err(NOT_APPROVED.into()),
         }
+    }
+}
+
+/// The claims door on the account service, under the CLI's stored sign-in. It never opens a browser or a Keychain
+/// dialog: without a sign-in the claim simply isn't taken.
+struct ClaimsDoor {
+    env: HashMap<String, String>,
+    /// The service's claims switch as last read, and when.
+    offered: std::sync::Mutex<Option<(Instant, bool)>>,
+}
+
+/// How long a read of the claims switch is kept.
+const CLAIMS_OFFER_KEEP: Duration = Duration::from_secs(60);
+
+impl claims::Door for ClaimsDoor {
+    fn post(&self, body: &Value) -> Result<Value, claims::Refused> {
+        let account = Account::from_env(&self.env).map_err(|_| claims::Refused::Other)?;
+        let url = format!("{}/cli/v1/needs-you/claims", account.issuer);
+        let mut session = Session::load_quietly(&account).map_err(|_| claims::Refused::Other)?;
+        match session.call(|client, token| client.post_json(&url, token, body.clone())) {
+            Ok(v) => Ok(v),
+            Err(SessionError::Api(ApiError::Status { status: 404, .. })) => Err(claims::Refused::Off),
+            Err(SessionError::Api(ApiError::Status { status: 409, code })) if code.as_deref() == Some("conflict") => Err(claims::Refused::Conflict),
+            Err(SessionError::Api(ApiError::Status { status: 409, .. })) => Err(claims::Refused::Lapsed),
+            Err(_) => Err(claims::Refused::Other),
+        }
+    }
+
+    fn issuer(&self) -> Option<String> {
+        Account::from_env(&self.env).ok().map(|a| a.issuer)
+    }
+
+    /// `impeccable_needs_you_claims: true` in the signed-in issuer's OAuth metadata. Missing, false, another issuer
+    /// or any error reads as off; without a sign-in nothing is asked. Only the service's own answer is kept a minute.
+    fn claims_offered(&self) -> bool {
+        let kept = *self.offered.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((_, on)) = kept.filter(|(at, _)| at.elapsed() < CLAIMS_OFFER_KEEP) {
+            return on;
+        }
+        let Ok(account) = Account::from_env(&self.env) else { return false };
+        if !impeccable_account::store::Store::new(&account).state().is_some_and(|s| s.signed_in) {
+            return false;
+        }
+        let url = format!("{}/.well-known/oauth-authorization-server", account.issuer);
+        let Ok(doc) = impeccable_account::http::Client::with_deadline(&account, Duration::from_secs(2)).get_json(&url, None) else { return false };
+        let on = doc["issuer"].as_str() == Some(account.issuer.as_str()) && doc["impeccable_needs_you_claims"] == json!(true);
+        *self.offered.lock().unwrap_or_else(|p| p.into_inner()) = Some((Instant::now(), on));
+        on
     }
 }
 
